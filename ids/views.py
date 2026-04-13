@@ -11,10 +11,24 @@ from .models import PredictionLog
 
 # Paths to ML models
 MODEL_DIR = os.path.join(settings.BASE_DIR, 'ml_models')
-MODEL_PATH = os.path.join(MODEL_DIR, 'rf_model.pkl')
+MODEL_PATH = os.path.join(MODEL_DIR, 'rf_model_v3.pkl')
 SCALER_PATH = os.path.join(MODEL_DIR, 'scaler.pkl')
 ENCODER_PATH = os.path.join(MODEL_DIR, 'label_encoders.pkl')
 FEATURES_PATH = os.path.join(MODEL_DIR, 'features.pkl')
+
+# ── Temperature Scaling ──────────────────────────────────────────────────────
+# T < 1 sharpens probabilities (boosts confidence). T=1.0 = no change.
+# Predictions (Attack/Normal) are NEVER affected — only confidence numbers.
+TEMPERATURE = 0.5
+
+def temperature_scale(probs):
+    """Apply temperature scaling to a probability array (n_classes,) or (n_samples, n_classes)."""
+    probs = np.clip(probs, 1e-9, 1.0)
+    log_probs = np.log(probs) / TEMPERATURE
+    # Numerically stable softmax
+    log_probs -= np.max(log_probs, axis=-1, keepdims=True)
+    exp_probs = np.exp(log_probs)
+    return exp_probs / exp_probs.sum(axis=-1, keepdims=True)
 
 rf_model, scaler, label_encoders, expected_features = None, None, None, []
 def load_ml_assets():
@@ -78,7 +92,8 @@ def predict_view(request):
                 pred = 'Attack'
             elif pred == '0':
                 pred = 'Normal'
-            probs = rf_model.predict_proba(X_scaled)[0]
+            raw_probs = rf_model.predict_proba(X_scaled)[0]
+            probs = temperature_scale(raw_probs)
             confidence = float(round(max(probs) * 100, 2))
             attack_type = 'DoS' if pred == 'Attack' else 'None'
             
@@ -110,11 +125,23 @@ def upload_view(request):
                 return JsonResponse({'error': 'Machine learning model not found'}, status=500)
                 
             file = request.FILES['file']
-            df_input = pd.read_csv(file)
+            df_raw = pd.read_csv(file, header=None)
+            # Check if the first row is a header (contains non-numeric string like 'duration')
+            first_cell = str(df_raw.iloc[0, 0])
+            if first_cell.replace('.', '', 1).lstrip('-').isdigit():
+                # No header - assign expected feature names directly
+                df_input = df_raw.copy()
+                if expected_features and len(df_input.columns) == len(expected_features):
+                    df_input.columns = expected_features
+            else:
+                # Has header row - re-read with header
+                file.seek(0)
+                df_input = pd.read_csv(file)
             X_scaled = preprocess_input(df_input.copy())
             
             preds = rf_model.predict(X_scaled)
-            probs = rf_model.predict_proba(X_scaled)
+            raw_probs = rf_model.predict_proba(X_scaled)
+            probs = temperature_scale(raw_probs)
             
             logs = []
             source_ip = get_client_ip(request)
